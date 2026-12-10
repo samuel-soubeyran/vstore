@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -130,13 +131,23 @@ func TestFailedCloneLeavesNothing(t *testing.T) {
 }
 
 func TestCleanObjectPath(t *testing.T) {
-	ok := map[string]string{"a/b": "a/b", `a\b`: "a/b", "./a": "a", "a/../b": "b"}
+	ok := map[string]string{
+		"a/b": "a/b", `a\b`: "a/b", "./a": "a", "a/../b": "b", "a//b/": "a/b",
+		"e\u0301cole": "\u00e9cole", // NFD input stored as NFC
+		"my file.txt": "my file.txt", "console": "console", "icon/x": "icon/x",
+	}
 	for in, want := range ok {
 		if got, err := CleanObjectPath(in); err != nil || got != want {
 			t.Errorf("CleanObjectPath(%q): expected %q, got %q, %v", in, want, got, err)
 		}
 	}
-	for _, in := range []string{"", ".", "..", "../x", "a/../../x", "/etc/x", `C:\x`} {
+	for _, in := range []string{
+		"", " ", ".", "..", "../x", `..\x`, "a/../../x", "/etc/x", `\x`, `C:\x`, "C:x",
+		"foo:bar", "a<b", "a>b", `a"b`, "a|b", "a?b", "a*b", "a\tb",
+		"note.", "trail ", " lead", "a./b",
+		"con", "CON", "con.d/x", "nul.txt", "Com1", "lpt9/x",
+		".DS_Store", "a/.hidden", "desktop.ini", "Thumbs.db",
+	} {
 		if _, err := CleanObjectPath(in); err == nil {
 			t.Errorf("CleanObjectPath(%q): expected error", in)
 		}
@@ -217,5 +228,82 @@ func TestCommitWithReadOnlyObjects(t *testing.T) {
 	// Tree of b/ is unchanged and gets rewritten by go-git.
 	if err := StoreSetValue(storeFile(t, "a/x"), "/k", "2", testKey, remote); err != nil {
 		t.Fatalf("set with read-only objects: %v", err)
+	}
+}
+
+// Case variants of existing files and folders map to the stored spelling.
+func TestResolveIgnoresCase(t *testing.T) {
+	useHome(t)
+	sp, _ := GetStorePath()
+	os.MkdirAll(filepath.Join(sp, "credentials"), 0700)
+	os.WriteFile(filepath.Join(sp, "credentials", "gmail"), []byte("x"), 0600)
+	os.WriteFile(filepath.Join(sp, "note"), []byte("x"), 0600)
+	newSel := func(target string, _ []string, allowNew bool) (string, error) { return target, nil }
+	cases := []struct{ in, want string }{
+		{"Credentials/Gmail", "credentials/gmail"}, // existing file
+		{"CREDENTIALS/new", "credentials/new"},     // new file in existing folder
+		{"Other/new", "Other/new"},                 // new folder keeps typed spelling
+	}
+	for _, c := range cases {
+		got, err := ResolveObjectPath(c.in, false, newSel)
+		want := filepath.Join(sp, filepath.FromSlash(c.want))
+		if err != nil || got != want {
+			t.Errorf("%q: expected %q, got %q, %v", c.in, want, got, err)
+		}
+	}
+	for _, in := range []string{"credentials", "note/x"} { // folder used as file, file as folder
+		if _, err := ResolveObjectPath(in, false, newSel); err == nil {
+			t.Errorf("%q: expected error", in)
+		}
+	}
+}
+
+func TestListSkipsSystemFiles(t *testing.T) {
+	useHome(t)
+	sp, _ := GetStorePath()
+	for _, f := range []string{"a/x", "a/.DS_Store", "a/desktop.ini", "Thumbs.db", ".hidden/y"} {
+		os.MkdirAll(filepath.Dir(filepath.Join(sp, filepath.FromSlash(f))), 0700)
+		os.WriteFile(filepath.Join(sp, filepath.FromSlash(f)), []byte("x"), 0600)
+	}
+	files, err := ListStoreFiles()
+	if err != nil || len(files) != 1 || files[0] != "a/x" {
+		t.Errorf("expected [a/x], got %q, %v", files, err)
+	}
+}
+
+// Writing a case variant through the full set path keeps a single git entry.
+func TestSetCaseVariantKeepsOneGitEntry(t *testing.T) {
+	remote := newBareRemote(t)
+	useHome(t)
+	SyncStore(remote)
+	newSel := func(target string, _ []string, _ bool) (string, error) { return target, nil }
+	for _, in := range []string{"credentials/gmail", "Credentials/Gmail", "CREDENTIALS/other"} {
+		p, err := ResolveObjectPath(in, false, newSel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = StoreSetValue(p, "/k", "v", testKey, remote); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repoPath, _ := GetRepoPath()
+	out, err := exec.Command("git", "-C", repoPath, "ls-files").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "store/credentials/gmail\nstore/credentials/other" {
+		t.Errorf("expected two lower-case entries, got:\n%s", got)
+	}
+}
+
+func TestNormalizePointer(t *testing.T) {
+	ok := map[string]string{"/login": "/login", "login": "/login", "a/b": "/a/b", "": ""}
+	for in, want := range ok {
+		if got, err := NormalizePointer(in); err != nil || got != want {
+			t.Errorf("NormalizePointer(%q): expected %q, got %q, %v", in, want, got, err)
+		}
+	}
+	if _, err := NormalizePointer("C:/Program Files/Git/login"); err == nil {
+		t.Error("expected error for Git Bash rewritten pointer")
 	}
 }

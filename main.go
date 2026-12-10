@@ -19,8 +19,8 @@ func PrintUsage() {
 	fmt.Println("vstore info : print vstore information")
 	fmt.Println("vstore ls : list all files")
 	fmt.Println("vstore get path/to/file : print content of file")
-	fmt.Println("vstore get path/to/file /jsonpointer : print value at /jsonpointer and copy it to the clipboard")
-	fmt.Println("vstore set path/to/file /jsonpointer [-g|-e] : set value at /jsonpointer from the clipboard, -g: generated, -e: typed")
+	fmt.Println("vstore get path/to/file [/]jsonpointer : print value at /jsonpointer and copy it to the clipboard")
+	fmt.Println("vstore set path/to/file [/]jsonpointer [-g|-e] : set value at /jsonpointer from the clipboard, -g: generated, -e: typed")
 	fmt.Println("vstore remove path/to/file : delete file")
 	fmt.Println("vstore create path/to/file : create an empty file")
 	fmt.Println()
@@ -113,6 +113,18 @@ func ReadTypedValue() (string, error) {
 	return value, nil
 }
 
+// NormalizePointer accepts "login" for "/login". Git Bash rewrites "/login" to a
+// Windows path such as "C:/Program Files/Git/login"; that case gets an explanation.
+func NormalizePointer(p string) (string, error) {
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\') {
+		return "", fmt.Errorf("%q looks like a path rewritten by Git Bash; write the pointer without the leading slash (e.g. login) or set MSYS_NO_PATHCONV=1", p)
+	}
+	if p != "" && !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p, nil
+}
+
 func printAndCopy(value string) {
 	if err := clipboard.WriteAll(value); err != nil {
 		Warn("couldn't copy to clipboard: %v", err)
@@ -166,6 +178,13 @@ func main() {
 	}
 	if _, err := CleanObjectPath(args[1]); err != nil {
 		Fatal(err, "invalid file path")
+	}
+	if len(args) >= 3 {
+		pointer, err := NormalizePointer(args[2])
+		if err != nil {
+			Fatal(err, "invalid JSON pointer")
+		}
+		args[2] = pointer
 	}
 
 	localPassword, err := GetLocalPassword()

@@ -35,6 +35,17 @@ Paths are fuzzy-matched. For `get` and `remove`, a single match is used; several
 show a picker. For `set`, any match shows a picker that also offers the typed path as a new
 file.
 
+Paths follow one rule on Windows, macOS and Linux, so a store checks out on all three:
+- `/` separates folders; `\` is accepted and converted
+- names match regardless of case; a new file reuses the spelling of existing folders
+- rejected: `< > : " | ? *`, control characters, a leading space, a trailing dot or space,
+  Windows reserved names (`con`, `nul`, `com1`, ... with or without extension), names
+  starting with `.`
+- accented names are stored in Unicode NFC
+- `.DS_Store`, `desktop.ini` and `Thumbs.db` are ignored
+
+The JSON pointer's leading slash is optional: `login` means `/login`.
+
 Every write pulls first and stops if the pull fails. If a push fails after a commit, the
 change stays local and is pushed on the next run.
 
@@ -48,7 +59,7 @@ change stays local and is pushed on the next run.
 | `VSTORE_DEBUG` | print stack traces on errors |
 
 On Windows the SSH agent may not be found (go-git v4 targets Pageant); set `VSTORE_SSH_KEY` if pushes fail.
-In Git Bash, `/login` is rewritten to a Windows path; run with `MSYS_NO_PATHCONV=1`.
+In Git Bash, `/login` is rewritten to a Windows path; write `login` or set `MSYS_NO_PATHCONV=1`.
 
 ## File format
 `VST2 | salt(32) | nonce | ciphertext | tag`, AES-256-GCM, key from PBKDF2-SHA512 with

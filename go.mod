@@ -9,6 +9,7 @@ require (
 	github.com/sethvargo/go-password v0.2.0
 	golang.org/x/crypto v0.0.0-20220525230936-793ad666bf5e
 	golang.org/x/term v0.0.0-20201126162022-7de9c90e9dd1
+	golang.org/x/text v0.3.6
 	gopkg.in/src-d/go-git.v4 v4.13.1
 )
 
