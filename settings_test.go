@@ -2,41 +2,55 @@ package main
 
 import (
 	"io/ioutil"
-	"os"
 	"testing"
 )
 
-func TestCreateEncodedSettingsFile(t *testing.T) {
-	path, err := GetSettingsFilePath()
+func TestSettingsRoundTrip(t *testing.T) {
+	t.Setenv("VSTORE_HOME", t.TempDir())
+	want := usersettings{Remote: "testremote", MasterKey: "testmasterkey"}
+	if err := WriteSettingsFile("testpassword", want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetSettings("testpassword")
 	if err != nil {
-		t.Error("Couldn't get settings file path", err)
+		t.Fatal(err)
 	}
-	err = os.Remove(path)
-	if err != nil && !os.IsNotExist(err) {
-		t.Error("Couldn't delete salt file", err)
+	if got != want {
+		t.Errorf("expected %+v, got %+v", want, got)
 	}
+	if _, err = GetSettings("wrong"); err == nil {
+		t.Error("expected error for wrong password")
+	}
+}
 
-	key := MakeKey([]byte("testpassword"), []byte("testsalt"))
-	settings := usersettings{Remote: "testremote", MasterKey: "testmasterkey"}
-	CreateEncodedSettingsFile(&key, settings)
+func TestSettingsLegacyUpgrade(t *testing.T) {
+	t.Setenv("VSTORE_HOME", t.TempDir())
+	if _, err := CreateRootDir(); err != nil {
+		t.Fatal(err)
+	}
+	salt, _ := GenerateSalt()
+	key := MakeKey([]byte("pw"), salt, LEGACY_KDF_ITERATIONS)
+	enc, _ := Encrypt([]byte(`{"remote":"r","master_key":"m"}`), &key)
+	path, _ := GetSettingsFilePath()
+	if err := ioutil.WriteFile(path, append(salt[:], enc...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetSettings("pw")
+	if err != nil || got.Remote != "r" || got.MasterKey != "m" {
+		t.Fatalf("expected legacy settings to load, got %+v, %v", got, err)
+	}
+	b, _ := ioutil.ReadFile(path)
+	if _, legacy, err := DecryptWithPassword(b, "pw"); err != nil || legacy {
+		t.Errorf("expected settings rewritten in current format, legacy=%v err=%v", legacy, err)
+	}
+}
 
-	file, err := os.Open(path)
-	if err != nil {
-		t.Error(err)
-	}
-	defer file.Close()
-	b, err := ioutil.ReadAll(file)
-	if err != nil {
-		t.Error(err)
-	}
-	if len(b) == 0 {
-		t.Error("Expecting content of settings file to not be empty")
-	}
-	plaintext, err := Decrypt(b, &key)
-	if err != nil {
-		t.Error("Couldn't decrypt file content", err)
-	}
-	if string(plaintext) != "{\"remote\":\"testremote\",\"master_key\":\"testmasterkey\"}" {
-		t.Error("Expecting file content to decrypt as the json settings object, got", string(plaintext))
+func TestSettingsEmptyFile(t *testing.T) {
+	t.Setenv("VSTORE_HOME", t.TempDir())
+	CreateRootDir()
+	path, _ := GetSettingsFilePath()
+	ioutil.WriteFile(path, nil, 0600)
+	if _, err := GetSettings("pw"); err == nil {
+		t.Error("expected error for empty settings file")
 	}
 }

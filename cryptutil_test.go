@@ -2,52 +2,65 @@ package main
 
 import (
 	"bytes"
-	"io/ioutil"
-	"os"
 	"testing"
 )
 
 func TestMakeKey(t *testing.T) {
-	salt := []byte("sdqfghjfdsfsdfgsdfgfsdfgsdgsdfgsdfgsdfgsdfgsdfdgsdfgsfgsdfgsdfgsfgsdfgsdfg")
-	key := MakeKey([]byte("password"), salt)
-	if len(key) != 32 {
-		t.Error("Expecting key of length 32, got", len(key))
+	var salt [PW_SALT_BYTES]byte
+	copy(salt[:], "sdqfghjfdsfsdfgsdfgfsdfgsdgsdfgs")
+	k1 := MakeKey([]byte("password"), salt, 1000)
+	k2 := MakeKey([]byte("password"), salt, 1000)
+	k3 := MakeKey([]byte("other"), salt, 1000)
+	if k1 != k2 {
+		t.Error("expected same key for same input")
+	}
+	if k1 == k3 {
+		t.Error("expected different key for different password")
 	}
 }
 
-func TestGetSalt(t *testing.T) {
-	path, err := GetSaltFilePath()
+func TestEncryptRoundTrip(t *testing.T) {
+	plain := []byte(`{"login":"a"}`)
+	enc, err := EncryptWithPassword(plain, "pw")
 	if err != nil {
-		t.Error("Couldn't get salt file path", err)
+		t.Fatal(err)
 	}
-	err = os.Remove(path)
-	if err != nil && !os.IsNotExist(err) {
-		t.Error("Couldn't delete salt file", err)
+	if !bytes.HasPrefix(enc, fileMagic) {
+		t.Error("expected magic prefix")
 	}
-	salt, err := GetSalt()
+	got, legacy, err := DecryptWithPassword(enc, "pw")
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-	if len(salt) < 8 {
-		t.Error("Expecting salt of length at least 8, got", len(salt))
+	if legacy || !bytes.Equal(got, plain) {
+		t.Errorf("expected %q legacy=false, got %q legacy=%v", plain, got, legacy)
 	}
+	if _, _, err = DecryptWithPassword(enc, "wrong"); err != ErrDecrypt {
+		t.Errorf("expected ErrDecrypt for wrong password, got %v", err)
+	}
+}
+
+func TestDecryptLegacyFormat(t *testing.T) {
+	plain := []byte(`{"login":"a"}`)
+	salt, _ := GenerateSalt()
+	key := MakeKey([]byte("pw"), salt, LEGACY_KDF_ITERATIONS)
+	enc, err := Encrypt(plain, &key)
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-	file, err := os.Open(path)
+	got, legacy, err := DecryptWithPassword(append(salt[:], enc...), "pw")
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-	defer file.Close()
-	b, err := ioutil.ReadAll(file)
-	if err != nil {
-		t.Error(err)
+	if !legacy || !bytes.Equal(got, plain) {
+		t.Errorf("expected %q legacy=true, got %q legacy=%v", plain, got, legacy)
 	}
-	if !bytes.Equal(b, salt) {
-		t.Error("Expecting content of salt file to be same as salt got", string(b), string(salt))
-	}
-	salt2, err := GetSalt()
-	if !bytes.Equal(salt, salt2) {
-		t.Error("Second call to GetSalt should return same salt", string(salt), string(salt2))
+}
+
+func TestDecryptShortInput(t *testing.T) {
+	for _, in := range [][]byte{nil, []byte("abc"), append([]byte(nil), fileMagic...)} {
+		if _, _, err := DecryptWithPassword(in, "pw"); err == nil {
+			t.Errorf("expected error for %q", in)
+		}
 	}
 }

@@ -3,49 +3,48 @@ package main
 import (
 	"errors"
 	"fmt"
-	"github.com/atotto/clipboard"
-	"github.com/sahilm/fuzzy"
-	"log"
+	"io/ioutil"
 	"os"
-	"path/filepath"
+	"runtime"
 	"strconv"
-  "github.com/sethvargo/go-password/password"
-  "strings"
-  "bufio"
+	"strings"
+
+	"github.com/atotto/clipboard"
+	"github.com/sethvargo/go-password/password"
 )
 
 func PrintUsage() {
 	fmt.Println("Usage:")
-	fmt.Println("vstore reset : reset the local store")
+	fmt.Println("vstore reset : delete the local store and settings")
 	fmt.Println("vstore info : print vstore information")
-  fmt.Println("vstore ls: list all files")
-	fmt.Println("vstore get path/to/file : get content of file")
-	fmt.Println("vstore get path/to/file /jsonpointer : get value at /jsonpointer, add value to clipboard")
-  fmt.Println("vstore set path/to/file /jsonpointer [–g|-e] : set value at /jsonpointer using value in [clipboard|-g: generate random|-e enter")
-  fmt.Println("vstore remove path/to/file")
-  fmt.Println("vstore create path/to/file: force create file")
+	fmt.Println("vstore ls : list all files")
+	fmt.Println("vstore get path/to/file : print content of file")
+	fmt.Println("vstore get path/to/file /jsonpointer : print value at /jsonpointer and copy it to the clipboard")
+	fmt.Println("vstore set path/to/file /jsonpointer [-g|-e] : set value at /jsonpointer from the clipboard, -g: generated, -e: typed")
+	fmt.Println("vstore remove path/to/file : delete file")
+	fmt.Println("vstore create path/to/file : create an empty file")
+	fmt.Println()
+	fmt.Println("Environment: VSTORE_PASSWORD (prompted if unset), VSTORE_GIT_USER, VSTORE_GIT_TOKEN,")
+	fmt.Println("VSTORE_SSH_KEY, VSTORE_SSH_KEY_PASSPHRASE, VSTORE_DEBUG")
 }
 
-func PrintInfo() (error){
+func PrintInfo() error {
 	path, err := GetRootPath()
 	if err != nil {
 		return err
 	}
 	fmt.Println("Info")
 	fmt.Printf("store path: %s\n", path)
-  return nil
+	return nil
 }
 
 func Reset() error {
 	path, err := GetRootPath()
 	if err != nil {
-    HandleErr(err, fmt.Sprintf("Couldn't reset at path %v", path))
 		return err
 	}
 	fmt.Printf("Trying to delete: %s\n", path)
-	err = os.RemoveAll(path)
-	if err != nil {
-		HandleErr(err,fmt.Sprintf("Couldn't delete %s\n", path))
+	if err = os.RemoveAll(path); err != nil {
 		return err
 	}
 	fmt.Printf("Successfully deleted: %s\n", path)
@@ -53,235 +52,210 @@ func Reset() error {
 }
 
 func ListFiles() error {
-  path, err := GetStorePath()
-  if err != nil {
-    HandleErr(err, fmt.Sprintf("Couldn't get storepath: %v", path))
-    return err
-  }
-  err = filepath.Walk(path,
-    func(path string, info os.FileInfo, err error) error {
-      if filepath.Base(path) == ".git" {
-        return filepath.SkipDir
-      }
-      if err != nil {
-        HandleErr(err, "Couldn't list files")
-        return err
-      }
-      fmt.Println(path)
-      return nil
-  })
-  if err != nil {
-    HandleErr(err, fmt.Sprintf("Error while listing files at path %v", path))
-  }
-  return err
+	files, err := ListStoreFiles()
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		fmt.Println(f)
+	}
+	return nil
 }
 
 func GeneratePassword() (string, error) {
-  value, err := password.Generate(10, 3, 2, false, false)
-  if err != nil {
-    HandleErr(err, "Couldn't generate value")
-  }
-  return value, err
+	return password.Generate(10, 3, 2, false, false)
 }
 
-func StdinSelector(target string, paths fuzzy.Matches) (string, error) {
-	for i := 0; i < len(paths); i++ {
-		fmt.Printf(" %d => %s\n", i, paths[i].Str)
+// StdinSelector prints the candidates and reads an index from stdin.
+func StdinSelector(target string, candidates []string, allowNew bool) (string, error) {
+	for i, c := range candidates {
+		fmt.Fprintf(os.Stderr, " %d => %s\n", i, c)
 	}
-	fmt.Printf(" %d => %s\n", len(paths), " ... new file path")
-	var idx string
-	fmt.Scanln(&idx)
-	i, err := strconv.Atoi(idx)
-	try := 0
-	for err != nil && try < 3 {
-		try++
-    HandleErr(err, fmt.Sprintf("Couldn't parse input as integer %v", idx))
-		fmt.Scanln(&idx)
-		i, err = strconv.Atoi(idx)
+	max := len(candidates) - 1
+	if allowNew {
+		max = len(candidates)
+		fmt.Fprintf(os.Stderr, " %d => new file %s\n", max, target)
 	}
-	if err != nil {
-		return "", errors.New("Couldn't select file.")
+	for try := 0; try < 3; try++ {
+		fmt.Fprint(os.Stderr, "> ")
+		line, err := ReadLine()
+		if err != nil {
+			return "", fmt.Errorf("couldn't read selection: %w", err)
+		}
+		i, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil || i < 0 || i > max {
+			Warn("enter a number between 0 and %d", max)
+			continue
+		}
+		if i == len(candidates) {
+			return target, nil
+		}
+		return candidates[i], nil
 	}
-	if i >= len(paths) {
-    return create_file_object(target)
-	}
-	return paths[i].Str, nil
+	return "", errors.New("couldn't select file")
 }
-func create_file_object(target string)(string, error) {
-	storepath, err := GetStorePath()
+
+// ReadTypedValue reads stdin until end of input. Inner line breaks are kept;
+// the final one is dropped.
+func ReadTypedValue() (string, error) {
+	eof := "Ctrl+D"
+	if runtime.GOOS == "windows" {
+		eof = "Ctrl+Z then Enter"
+	}
+	fmt.Fprintf(os.Stderr, "Enter the value, then a line break and %s:\n", eof)
+	b, err := ioutil.ReadAll(stdin)
 	if err != nil {
-    HandleErr(err, "Couldn't get store path")
 		return "", err
 	}
-	path := filepath.Join(storepath, target)
-	exists, _ := PathExists(path)
-	if exists {
-		return target, nil
-	}
-	err = os.MkdirAll(filepath.Dir(path), os.ModePerm)
-	if err != nil {
-    HandleErr(err, fmt.Sprintf("Couldn't create dirs %v", path))
-		return "", err
-	}
-	return target, nil
+	value := strings.ReplaceAll(string(b), "\r\n", "\n")
+	value = strings.TrimSuffix(value, "\n")
+	fmt.Fprintln(os.Stderr, "-->Storing")
+	return value, nil
 }
-func remove_file_object(target string) error {
-  storepath, err := GetStorePath()
-  if err != nil {
-    HandleErr(err, "Couldn't get store path")
-    return err
-  }
-  path := filepath.Join(storepath, target)
-  err = os.Remove(path)
-  if err != nil {
-    HandleErr(err, fmt.Sprintf("Couldn't remove at path %v", path))
-    return err
-  }
-  return StoreUpdateRemote(path)
-}
-func get_value_at_pointer(path string, jsonpointer string, key string) error {
-	value, err := StoreGetValue(path, jsonpointer, key)
-	if err != nil {
-    HandleErr(err, "Couldn't get the value")
-    return err
+
+func printAndCopy(value string) {
+	if err := clipboard.WriteAll(value); err != nil {
+		Warn("couldn't copy to clipboard: %v", err)
 	}
-	clipboard.WriteAll(value)
 	fmt.Println(value)
-  return nil
 }
+
 func main() {
-	log.SetFlags(log.LstdFlags | log.Lshortfile)
 	args := os.Args[1:]
-	if len(args) == 0 || len(args) > 4 {
+	if len(args) == 0 {
 		PrintUsage()
 		os.Exit(1)
 	}
-	// Reset the store
-	if len(args) == 1 {
-		if args[0] == "info" {
-			PrintInfo()
-			os.Exit(0)
-		}
-		if args[0] == "reset" {
-			Reset()
-			os.Exit(0)
-		}
-    if args[0] == "ls" {
-      ListFiles()
-      os.Exit(0)
-    }
-		PrintUsage()
-		os.Exit(1)
-	}
-
-	// Get the settings
-	password := os.Getenv("VSTORE_PASSWORD")
-	settings, err := GetSettings(password)
-	if err != nil {
-    HandleErr(err, "Couldn't get the settings")
-    os.Exit(1)
-	}
-
-	// Update the store
-	err = UpdateStore(settings.Remote)
-	if err != nil {
-    HandleErr(err, "Couldn't update the sore")
-    os.Exit(1)
-	}
-
-	// Get content file path
-	rel_filepath := args[1]
-	path, err := FindObjectPath(rel_filepath, StdinSelector)
-	if err != nil {
-    HandleErr(err, fmt.Sprintf("Couldn't find path from %v", rel_filepath))
-		os.Exit(1)
-	}
-
 	cmd := args[0]
-  // case 0 : Create file
-  if cmd == "create" && len(args) == 2 {
-    rel_path, err := create_file_object(rel_filepath)
-    if err != nil {
-      HandleErr(err, "Couldn't create file")
-      os.Exit(1)
-    }
-    storepath, err := GetStorePath()
-    if err != nil {
-      HandleErr(err, "Couldn't get store path")
-      os.Exit(1)
-    }
-    path = filepath.Join(storepath, rel_path)
-    err = StoreSetValue(path, "/touchobject", "create", settings.MasterKey)
-    if err != nil {
-      HandleErr(err, fmt.Sprintf("Couldn't write file at path %v", path))
-      os.Exit(1)
-    }
-    os.Exit(0)
-  }
-  // Remove file
-  if cmd == "remove" && len(args) == 2 {
-    err := remove_file_object(rel_filepath)
-    if err != nil {
-      HandleErr(err, fmt.Sprintf("Couldn't remove file at path %v", rel_filepath))
-      os.Exit(1)
-    }
-    os.Exit(0)
-  }
-	// case 1 : Get file content
-	if cmd == "get" && len(args) == 2 {
-		rawjson, err := GetRawJsonContent(path, settings.MasterKey)
-		if err != nil {
-			HandleErr(err, fmt.Sprintf("Couldn't get the content of file at path %v", path))
-      os.Exit(1)
+
+	// Commands that don't need settings.
+	switch cmd {
+	case "info", "reset", "ls":
+		if len(args) != 1 {
+			PrintUsage()
+			os.Exit(1)
 		}
-		fmt.Println(string(rawjson))
-		os.Exit(0)
-	}
-	jsonpointer := args[2]
-	// case 2 : Get value of file at json pointer
-	if cmd == "get" && len(args) == 3 {
-    err := get_value_at_pointer(path, jsonpointer, settings.MasterKey)
+		var err error
+		switch cmd {
+		case "info":
+			err = PrintInfo()
+		case "reset":
+			err = Reset()
+		case "ls":
+			err = ListFiles()
+		}
 		if err != nil {
-      HandleErr(err, fmt.Sprintf("Couldn't read the value at path %v, json path: %v", path, jsonpointer))
-      os.Exit(1)
-    }
-    os.Exit(0)
+			Fatal(err, cmd+" failed")
+		}
+		return
 	}
-	// case 3 : Set value of file at json pointer
-	if cmd == "set" && len(args) <= 4 {
-    value, err := "", errors.New("")
-    if len(args) == 4 && args[3] == "-g" {
-      value, err = GeneratePassword()
-      if err != nil {
-        HandleErr(err, "Couldn't generate value")
-        os.Exit(1)
-      }
-    } else if len(args) == 4 && args[3] == "-e" {
-      var str strings.Builder
-      scanner := bufio.NewScanner(os.Stdin)
-      fmt.Println("To register the value, break line and ctrl+d.\nEnter text -->")
-	    for scanner.Scan() {
-		    str.WriteString(scanner.Text()) // Println will add back the final '\n'
-	    }
-	    if err := scanner.Err(); err != nil {
-		    HandleErr(err, "Couldn't read the value from stdin")
-        os.Exit(1)
-	    }
-      value = str.String()
-      fmt.Println("-->Storing")
-    } else {
-		  value, err = clipboard.ReadAll()
-		  if err != nil {
-			  HandleErr(err, "Couldn't read the value from clipboard")
-        os.Exit(1)
-		  }
-    }
-		err = StoreSetValue(path, jsonpointer, value, settings.MasterKey)
+
+	// Validate arguments before any prompt or network access.
+	valid := false
+	switch cmd {
+	case "get":
+		valid = len(args) == 2 || len(args) == 3
+	case "create", "remove":
+		valid = len(args) == 2
+	case "set":
+		valid = len(args) == 3 || (len(args) == 4 && (args[3] == "-g" || args[3] == "-e"))
+	}
+	if !valid {
+		PrintUsage()
+		os.Exit(1)
+	}
+	if _, err := CleanObjectPath(args[1]); err != nil {
+		Fatal(err, "invalid file path")
+	}
+
+	localPassword, err := GetLocalPassword()
+	if err != nil {
+		Fatal(err, "couldn't get the local password")
+	}
+	settings, err := GetSettings(localPassword)
+	if err != nil {
+		Fatal(err, "couldn't get the settings")
+	}
+
+	// Writes need an up-to-date store; reads can use the local copy.
+	if err = SyncStore(settings.Remote); err != nil {
+		if cmd != "get" {
+			Fatal(err, "couldn't sync the store; nothing was changed")
+		}
+		HandleErr(err, "couldn't sync the store, reading local copy")
+	}
+
+	finish := func(err error, msg string) {
 		if err != nil {
-      HandleErr(err, fmt.Sprintf("Couldn't set the value at path: %v, jsonpointer: %v, value: %v ", path, jsonpointer, value))
-		  os.Exit(1)
-    }
-		get_value_at_pointer(path, jsonpointer, settings.MasterKey)
-		os.Exit(0)
+			Fatal(err, msg)
+		}
+	}
+
+	switch cmd {
+	case "create":
+		path, err := ResolveObjectPath(args[1], false, func(target string, _ []string, _ bool) (string, error) {
+			return target, nil
+		})
+		if err != nil {
+			Fatal(err, "couldn't create file")
+		}
+		if exists, _ := PathExists(path); exists {
+			Warn("%v already exists, nothing to do", args[1])
+			return
+		}
+		finish(StoreWriteDocument(path, map[string]interface{}{}, settings.MasterKey, settings.Remote), "couldn't create file")
+
+	case "remove":
+		path, err := ResolveObjectPath(args[1], true, StdinSelector)
+		if err != nil {
+			Fatal(err, "couldn't find file")
+		}
+		if err = os.Remove(path); err != nil {
+			Fatal(err, "couldn't remove file")
+		}
+		finish(StoreUpdateRemote(path, settings.Remote), "couldn't record removal")
+
+	case "get":
+		path, err := ResolveObjectPath(args[1], true, StdinSelector)
+		if err != nil {
+			Fatal(err, "couldn't find file")
+		}
+		if len(args) == 2 {
+			rawjson, err := GetRawJsonContent(path, settings.MasterKey)
+			if err != nil {
+				Fatal(err, "couldn't read file")
+			}
+			fmt.Println(string(rawjson))
+			return
+		}
+		value, err := StoreGetValue(path, args[2], settings.MasterKey)
+		if err != nil {
+			Fatal(err, "couldn't read value")
+		}
+		printAndCopy(value)
+
+	case "set":
+		path, err := ResolveObjectPath(args[1], false, StdinSelector)
+		if err != nil {
+			Fatal(err, "couldn't find file")
+		}
+		var value string
+		switch {
+		case len(args) == 4 && args[3] == "-g":
+			value, err = GeneratePassword()
+		case len(args) == 4 && args[3] == "-e":
+			value, err = ReadTypedValue()
+		default:
+			value, err = clipboard.ReadAll()
+		}
+		if err != nil {
+			Fatal(err, "couldn't get the value")
+		}
+		err = StoreSetValue(path, args[2], value, settings.MasterKey, settings.Remote)
+		if err != nil && !errors.Is(err, ErrNotPushed) {
+			Fatal(err, "couldn't set the value")
+		}
+		printAndCopy(value)
+		finish(err, "value saved")
 	}
 }
